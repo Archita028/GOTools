@@ -3,6 +3,7 @@ import uuid
 import subprocess
 import time
 import shutil
+import platform
 from fastapi import FastAPI, UploadFile, File, Form, BackgroundTasks, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -10,6 +11,7 @@ from starlette.requests import Request
 from PIL import Image
 from PyPDF2 import PdfMerger
 from apscheduler.schedulers.background import BackgroundScheduler
+from fastapi.staticfiles import StaticFiles
 
 # --- RATE LIMITING IMPORTS ---
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -32,12 +34,18 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# --- CONFIGURATION ---
-GHOSTSCRIPT_PATH = r"C:\Program Files\gs\gs10.06.0\bin\gswin64c.exe" 
-LIBREOFFICE_PATH = r"C:\Program Files\LibreOffice\program\soffice.exe"
-UPLOAD_DIR = "temp_storage"
-MAX_IMAGE_COUNT = 20  # Prevent memory overflow
+# --- SMART CONFIGURATION (Detects Windows vs Linux) ---
+if platform.system() == "Windows":
+    # Paths for your local Windows machine
+    GHOSTSCRIPT_PATH = r"C:\Program Files\gs\gs10.06.0\bin\gswin64c.exe" 
+    LIBREOFFICE_PATH = r"C:\Program Files\LibreOffice\program\soffice.exe"
+else:
+    # Paths for WSL, Docker, and DigitalOcean (Linux)
+    GHOSTSCRIPT_PATH = "gs" 
+    LIBREOFFICE_PATH = "soffice"
 
+UPLOAD_DIR = "temp_storage"
+MAX_IMAGE_COUNT = 20 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 # --- HELPER FUNCTIONS ---
@@ -50,7 +58,7 @@ def check_disk_space():
 
 def cleanup_files(paths: list):
     """Immediate cleanup for successful tasks."""
-    time.sleep(5) # Delay to ensure download is complete
+    time.sleep(5) 
     for path in paths:
         try:
             if os.path.exists(path):
@@ -60,7 +68,6 @@ def cleanup_files(paths: list):
 
 def janitor_cleanup():
     """Janitor: Deletes forgotten files older than 60 minutes."""
-    print("🧹 Janitor: Running scheduled cleanup...")
     now = time.time()
     if os.path.exists(UPLOAD_DIR):
         for filename in os.listdir(UPLOAD_DIR):
@@ -69,7 +76,7 @@ def janitor_cleanup():
                 try:
                     if os.path.isfile(file_path): os.remove(file_path)
                     elif os.path.isdir(file_path): shutil.rmtree(file_path)
-                except Exception as e: print(f"Janitor error: {e}")
+                except Exception: pass
 
 # Start Janitor Scheduler
 scheduler = BackgroundScheduler()
@@ -98,12 +105,9 @@ async def convert_document(request: Request, background_tasks: BackgroundTasks, 
         output_path = os.path.join(UPLOAD_DIR, f"in_{job_id}.pdf")
         background_tasks.add_task(cleanup_files, [input_path, output_path])
         return FileResponse(output_path, filename=f"GoFileTools_{os.path.splitext(file.filename)[0]}.pdf")
-    except subprocess.TimeoutExpired:
-        cleanup_files([input_path])
-        raise HTTPException(status_code=504, detail="Processing timeout.")
     except Exception as e:
         cleanup_files([input_path])
-        raise HTTPException(status_code=500, detail="Engine error.")
+        raise HTTPException(status_code=500, detail="Conversion Engine Error")
 
 # --- 2. IMAGES TO PDF ---
 @app.post("/image-tool")
@@ -132,7 +136,7 @@ async def image_to_pdf(request: Request, background_tasks: BackgroundTasks, file
         return FileResponse(output_path, filename="GoFileTools_Images.pdf")
     except Exception:
         background_tasks.add_task(cleanup_files, temp_image_paths)
-        raise HTTPException(status_code=500, detail="Image error.")
+        raise HTTPException(status_code=500, detail="Image processing error.")
 
 # --- 3. COMPRESS TO SIZE ---
 @app.post("/compress-to-size")
@@ -194,3 +198,26 @@ async def merge_pdfs(request: Request, background_tasks: BackgroundTasks, files:
     except Exception:
         background_tasks.add_task(cleanup_files, temp_files)
         raise HTTPException(status_code=500, detail="Merge failed.")
+
+# --- 5. STATIC FILES (SERVE REACT FRONTEND) ---
+# This looks for a folder named 'static' (your dist folder)
+if os.path.exists("static"):
+    app.mount("/assets", StaticFiles(directory="static/assets"), name="assets")
+
+@app.get("/{full_path:path}")
+async def serve_react_app(request: Request, full_path: str):
+    # If the user is trying to reach an API endpoint, don't serve index.html
+    if full_path in ["convert-doc", "image-tool", "compress-to-size", "merge"]:
+        raise HTTPException(status_code=404)
+    
+    # Check if the requested file exists in the static folder
+    file_path = os.path.join("static", full_path)
+    if os.path.exists(file_path) and os.path.isfile(file_path):
+        return FileResponse(file_path)
+
+    # Return React index.html for all other routes (handles React Router)
+    index_path = os.path.join("static", "index.html")
+    if os.path.exists(index_path):
+        return FileResponse(index_path)
+    
+    return {"message": "GoFileTools API is running. Frontend 'static' folder not found."}
